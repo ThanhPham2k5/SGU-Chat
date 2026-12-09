@@ -4,5 +4,6 @@ public enum RoomBookingStatus {
     PENDING,
     APPROVED,
     REJECTED,
-    EMAIL_FAILED
+    EMAIL_FAILED,
+    CANCELLED
 }

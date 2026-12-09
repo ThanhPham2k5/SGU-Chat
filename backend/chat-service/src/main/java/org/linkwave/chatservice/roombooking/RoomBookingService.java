@@ -23,6 +23,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 
 @Slf4j
 @Service
@@ -51,7 +52,7 @@ public class RoomBookingService {
 
     /** Validates, persists and emails a request. An unsuccessful mail attempt is retained as EMAIL_FAILED for audit. */
     public String requestBooking(Long requesterId, String requesterUsername, String requesterName,
-                                  String requesterPhone, String command) {
+                                 String requesterPhone, String command) {
         final LocalDate today = LocalDate.now(ZONE);
         final RoomBookingCommandParser.BookingRequest request;
         try {
@@ -69,7 +70,7 @@ public class RoomBookingService {
         }
         if (maxAttendees <= 0 || responseTokenTtlHours <= 0
                 || (request.durationMinutes() == null
-                    && (defaultDurationMinutes < 15 || defaultDurationMinutes > 480))) {
+                && (defaultDurationMinutes < 15 || defaultDurationMinutes > 480))) {
             log.error("Cấu hình room-booking không hợp lệ: maxAttendees={}, defaultDuration={}, tokenTtlHours={}",
                     maxAttendees, defaultDurationMinutes, responseTokenTtlHours);
             return "Tính năng đặt phòng hiện chưa được cấu hình đúng. Vui lòng liên hệ quản trị viên.";
@@ -85,8 +86,15 @@ public class RoomBookingService {
             return "Thời lượng cuộc họp không hợp lệ hoặc kết thúc sau nửa đêm. Hãy chọn từ 15 đến 480 phút và giờ kết thúc trong cùng ngày.";
         }
 
-        final String rawToken = createToken();
         final Instant now = Instant.now();
+        final LocalTime requestedEnd = request.startTime().plusMinutes(durationMinutes);
+        final Optional<RoomBooking> conflict = findOwnConflict(
+                requesterId, request.date(), request.startTime(), requestedEnd, now);
+        if (conflict.isPresent()) {
+            return describeConflict(conflict.get());
+        }
+
+        final String rawToken = createToken();
         final RoomBooking booking = repository.save(RoomBooking.builder()
                 .requesterId(requesterId)
                 .requesterUsername(requesterUsername)
@@ -120,6 +128,65 @@ public class RoomBookingService {
                 + " (" + durationMinutes + " phút)\n"
                 + "Số lượng sinh viên: " + request.attendeeCount() + "\n"
                 + "Trạng thái: Đang chờ bộ phận sắp xếp xác nhận. SGU Bot sẽ thông báo khi có kết quả.";
+    }
+
+    /**
+     * Cancels one of the caller's own bookings. Only PENDING or APPROVED bookings that have not started yet can be
+     * cancelled. The status change is atomic, and the one-time response token is cleared so the email link stops working.
+     */
+    public String cancelBooking(Long requesterId, String command) {
+        final String[] parts = command == null ? new String[0] : command.trim().split("\\s+");
+        if (parts.length != 2 || parts[1].isBlank()) {
+            return "Sai cú pháp. Dùng: /huyphong <mã yêu cầu>. Xem mã bằng lệnh /lichhop.";
+        }
+        final String bookingId = parts[1];
+
+        final RoomBooking booking = repository.findById(bookingId)
+                .filter(found -> requesterId.equals(found.getRequesterId()))
+                .orElse(null);
+        if (booking == null) {
+            return "Không tìm thấy lịch đặt phòng với mã này trong tài khoản của bạn.";
+        }
+        if (booking.getStatus() != RoomBookingStatus.PENDING && booking.getStatus() != RoomBookingStatus.APPROVED) {
+            return "Lịch này đang ở trạng thái " + statusLabel(booking.getStatus()) + " nên không thể hủy.";
+        }
+
+        final Instant now = Instant.now();
+        final LocalDate today = LocalDate.now(ZONE);
+        final LocalTime currentTime = LocalTime.now(ZONE);
+        if (booking.getDate().isBefore(today)
+                || (booking.getDate().equals(today) && !booking.getStartTime().isAfter(currentTime))) {
+            return "Lịch này đã bắt đầu hoặc đã qua nên không thể hủy.";
+        }
+
+        final Criteria criteria = new Criteria().andOperator(
+                Criteria.where("id").is(bookingId),
+                Criteria.where("requesterId").is(requesterId),
+                Criteria.where("status").in(RoomBookingStatus.PENDING, RoomBookingStatus.APPROVED));
+        final Update update = new Update()
+                .set("status", RoomBookingStatus.CANCELLED)
+                .set("cancelledAt", now)
+                .set("responseTokenHash", null)
+                .set("responseTokenExpiresAt", null);
+        final RoomBooking cancelled = mongoTemplate.findAndModify(
+                Query.query(criteria), update, FindAndModifyOptions.options().returnNew(true), RoomBooking.class);
+        if (cancelled == null) {
+            return "Lịch này vừa được cập nhật bởi hệ thống, vui lòng kiểm tra lại bằng /lichhop.";
+        }
+
+        final boolean wasApproved = booking.getStatus() == RoomBookingStatus.APPROVED;
+        final String base = "Đã hủy lịch đặt phòng ngày " + cancelled.getDate().format(DATE)
+                + " lúc " + cancelled.getStartTime().format(TIME)
+                + " – " + cancelled.getStartTime().plusMinutes(cancelled.getDurationMinutes()).format(TIME)
+                + ". Mã: " + cancelled.getId() + ".";
+        try {
+            emailService.sendCancellation(cancelled, wasApproved);
+        } catch (MailException | IllegalStateException e) {
+            log.error("Không gửi được email hủy yêu cầu đặt phòng {}: {}", cancelled.getId(), e.getMessage());
+            return base + "\nLưu ý: lịch đã hủy trong hệ thống nhưng chưa gửi được thông báo cho bộ phận sắp xếp. "
+                    + "Vui lòng liên hệ bộ phận trực tiếp.";
+        }
+        return base + "\nĐã thông báo cho bộ phận sắp xếp phòng họp.";
     }
 
     /** Upcoming approved room bookings belonging to the calling user only. */
@@ -200,17 +267,64 @@ public class RoomBookingService {
 
         final String message = decision == RoomBookingDecision.APPROVE
                 ? "Yêu cầu đặt phòng họp của bạn đã được chấp thuận.\n"
-                    + "Ngày: " + updated.getDate().format(DATE) + "\n"
-                    + "Thời gian: " + updated.getStartTime().format(TIME) + " – "
-                    + updated.getStartTime().plusMinutes(updated.getDurationMinutes()).format(TIME) + "\n"
-                    + "Phòng: " + updated.getRoom() + "\n"
-                    + "Số lượng sinh viên: " + updated.getAttendeeCount() + "\n"
-                    + "Mã yêu cầu: " + updated.getId()
+                + "Ngày: " + updated.getDate().format(DATE) + "\n"
+                + "Thời gian: " + updated.getStartTime().format(TIME) + " – "
+                + updated.getStartTime().plusMinutes(updated.getDurationMinutes()).format(TIME) + "\n"
+                + "Phòng: " + updated.getRoom() + "\n"
+                + "Số lượng sinh viên: " + updated.getAttendeeCount() + "\n"
+                + "Mã yêu cầu: " + updated.getId()
                 : "Yêu cầu đặt phòng họp ngày " + updated.getDate().format(DATE)
-                    + " lúc " + updated.getStartTime().format(TIME)
-                    + " đã bị bộ phận sắp xếp từ chối. Mã yêu cầu: " + updated.getId();
+                + " lúc " + updated.getStartTime().format(TIME)
+                + " đã bị bộ phận sắp xếp từ chối. Mã yêu cầu: " + updated.getId();
         botNotificationService.notifyUser(updated.getRequesterId(), message);
         return updated;
+    }
+
+    /** Pending requests whose link has expired can never be decided, so they must not block new bookings. */
+    private static final List<RoomBookingStatus> BLOCKING_STATUSES =
+            List.of(RoomBookingStatus.PENDING, RoomBookingStatus.APPROVED);
+
+    private Optional<RoomBooking> findOwnConflict(Long requesterId, LocalDate date,
+                                                  LocalTime start, LocalTime end, Instant now) {
+        return repository.findByRequesterIdAndDateAndStatusIn(requesterId, date, BLOCKING_STATUSES).stream()
+                .filter(existing -> isStillBlocking(existing, now))
+                .filter(existing -> overlaps(start, end,
+                        existing.getStartTime(), existing.getStartTime().plusMinutes(existing.getDurationMinutes())))
+                .findFirst();
+    }
+
+    /** Package-private for unit tests. */
+    static boolean isStillBlocking(RoomBooking booking, Instant now) {
+        if (booking.getStatus() == RoomBookingStatus.APPROVED) {
+            return true;
+        }
+        return booking.getStatus() == RoomBookingStatus.PENDING
+                && booking.getResponseTokenExpiresAt() != null
+                && booking.getResponseTokenExpiresAt().isAfter(now);
+    }
+
+    /** Half-open intervals: 15:00–16:00 and 16:00–17:00 do not overlap. Package-private for unit tests. */
+    static boolean overlaps(LocalTime aStart, LocalTime aEnd, LocalTime bStart, LocalTime bEnd) {
+        return aStart.isBefore(bEnd) && bStart.isBefore(aEnd);
+    }
+
+    private String describeConflict(RoomBooking existing) {
+        final LocalTime existingEnd = existing.getStartTime().plusMinutes(existing.getDurationMinutes());
+        return "Bạn đã có lịch họp trùng thời gian: ngày " + existing.getDate().format(DATE)
+                + ", " + existing.getStartTime().format(TIME) + " – " + existingEnd.format(TIME)
+                + " (mã " + existing.getId() + ", " + statusLabel(existing.getStatus()) + ")."
+                + " Vui lòng chọn thời gian khác, "
+                + "hoặc hủy lịch cũ bằng /huyphong <mã>.";
+    }
+
+    private static String statusLabel(RoomBookingStatus status) {
+        return switch (status) {
+            case PENDING -> "đang chờ duyệt";
+            case APPROVED -> "đã duyệt";
+            case REJECTED -> "bị từ chối";
+            case EMAIL_FAILED -> "gửi email thất bại";
+            case CANCELLED -> "đã hủy";
+        };
     }
 
     private static String createToken() {

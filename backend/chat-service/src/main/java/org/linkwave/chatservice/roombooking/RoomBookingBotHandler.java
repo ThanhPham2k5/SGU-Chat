@@ -29,6 +29,10 @@ public class RoomBookingBotHandler {
         }
     }
 
+    public String cancel(Long userId, String command) {
+        return roomBookingService.cancelBooking(userId, command);
+    }
+
     public String upcoming(Long userId) {
         return roomBookingService.upcomingBookings(userId);
     }

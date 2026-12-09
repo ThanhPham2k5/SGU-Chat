@@ -60,6 +60,7 @@ public class BotService {
             new Command("/lichgac", Set.of("ROLE_LECTURER"), "Lịch gác thi"),
             new Command("/datphong", Set.of("ROLE_LECTURER", "ROLE_ADMIN", "ROLE_ROOT"), "Yêu cầu đặt phòng họp"),
             new Command("/lichhop", Set.of("ROLE_LECTURER", "ROLE_ADMIN", "ROLE_ROOT"), "Lịch phòng họp đã được xác nhận"),
+            new Command("/huyphong", Set.of("ROLE_LECTURER", "ROLE_ADMIN", "ROLE_ROOT"), "Hủy lịch phòng họp (mã từ /lichhop)"),
             new Command("/baocao", Set.of("ROLE_ADMIN", "ROLE_ROOT"), "Báo cáo chờ xử lý"),
             new Command("/role", Set.of("ROLE_ROOT"), "Gán/thu hồi vai trò")
     );
@@ -121,6 +122,7 @@ public class BotService {
             case "/lichgac" -> academic.duties(userId);
             case "/datphong" -> roomBooking.request(userId, username, bearer, input);
             case "/lichhop" -> roomBooking.upcoming(userId);
+            case "/huyphong" -> roomBooking.cancel(userId, input);
             default -> "Lệnh " + command.name() + " đang được phát triển.";
         };
     }
