@@ -47,4 +47,5 @@ public class RoomBooking {
 
     private Instant createdAt;
     private Instant respondedAt;
+    private Instant cancelledAt;
 }

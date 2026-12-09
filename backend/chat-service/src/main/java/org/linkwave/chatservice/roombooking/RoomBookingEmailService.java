@@ -106,6 +106,62 @@ public class RoomBookingEmailService {
         }
     }
 
+    /** Tells the booking office that the requester cancelled, so the request is not processed. */
+    public void sendCancellation(RoomBooking booking, boolean wasApproved) {
+        if (isBlank(mailTo) || isBlank(mailFrom)) {
+            throw new IllegalStateException("Thiếu cấu hình email đặt phòng (ROOM_BOOKING_EMAIL_TO, ROOM_BOOKING_EMAIL_FROM).");
+        }
+
+        final String requesterUsernameText = valueOr(booking.getRequesterUsername(), "Không có");
+        final String date = booking.getDate().format(DATE);
+        final String start = booking.getStartTime().format(TIME);
+        final String end = booking.getStartTime().plusMinutes(booking.getDurationMinutes()).format(TIME);
+        final String roomText = valueOr(booking.getRoom(), "Chưa gán");
+        final String noteText = wasApproved
+                ? "Yêu cầu này đã được duyệt trước đó."
+                : "Yêu cầu này chưa được xử lý.";
+        final String subject = "Hủy yêu cầu đặt phòng họp #" + booking.getId();
+
+        final String html = """
+                <!doctype html>
+                <html lang="vi"><head><meta charset="UTF-8"></head>
+                <body style="font-family:Arial,sans-serif;color:#222;line-height:1.55">
+                  <h2>Hủy yêu cầu đặt phòng họp</h2>
+                  <p>Người yêu cầu đã hủy yêu cầu sau:</p>
+                  <table cellpadding="7" cellspacing="0" style="border-collapse:collapse">
+                    <tr><td><b>Mã yêu cầu</b></td><td>%s</td></tr>
+                    <tr><td><b>Tên đăng nhập</b></td><td>%s (ID %d)</td></tr>
+                    <tr><td><b>Ngày</b></td><td>%s</td></tr>
+                    <tr><td><b>Thời gian</b></td><td>%s – %s</td></tr>
+                    <tr><td><b>Phòng</b></td><td>%s</td></tr>
+                    <tr><td><b>Số lượng sinh viên</b></td><td>%d</td></tr>
+                  </table>
+                  <p>%s</p>
+                </body></html>
+                """.formatted(HtmlUtils.htmlEscape(booking.getId()),
+                HtmlUtils.htmlEscape(requesterUsernameText), booking.getRequesterId(),
+                date, start, end, HtmlUtils.htmlEscape(roomText), booking.getAttendeeCount(),
+                HtmlUtils.htmlEscape(noteText));
+
+        final String text = "Hủy yêu cầu đặt phòng họp #" + booking.getId() + "\n"
+                + "Tên đăng nhập: " + requesterUsernameText + " (ID " + booking.getRequesterId() + ")\n"
+                + "Ngày: " + date + "\nThời gian: " + start + " - " + end + "\n"
+                + "Phòng: " + roomText + "\nSố lượng sinh viên: " + booking.getAttendeeCount() + "\n\n"
+                + noteText;
+
+        try {
+            final MimeMessage message = mailSender.createMimeMessage();
+            final MimeMessageHelper helper = new MimeMessageHelper(message, true, StandardCharsets.UTF_8.name());
+            helper.setFrom(mailFrom);
+            helper.setTo(mailTo);
+            helper.setSubject(subject);
+            helper.setText(text, html);
+            mailSender.send(message);
+        } catch (MessagingException e) {
+            throw new IllegalStateException("Không thể tạo email hủy yêu cầu đặt phòng.", e);
+        }
+    }
+
     private static String valueOr(String value, String fallback) {
         return isBlank(value) ? fallback : value;
     }
